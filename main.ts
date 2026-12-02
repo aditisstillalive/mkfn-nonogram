@@ -1,7 +1,8 @@
-// Nonogram solver. Each row and column is a layered automaton over its clue, put in CNF so that unit propagation
-// is exact line solving; a CDCL SAT solver (binary implication lists, linked watches, 1UIP with recursive
-// minimisation, VSIDS over the cells, phases seeded from line odds, Luby restarts, LBD reduction) searches.
-// Work is counted in propagation visits, never timed, so two runs write the same bytes.
+// Nonogram solver. RRR (divide and concur over row and column copies, line projections by DP) solves most puzzles;
+// one of up to 55 a side that RRR leaves goes to CDCL: each row and column a layered automaton over its clue, in
+// CNF so that unit propagation is exact line solving, searched by a SAT solver (binary implication lists, linked
+// watches, 1UIP with recursive minimisation, VSIDS over the cells, Luby restarts, LBD reduction).
+// Work is counted in steps and visits, never timed, so two runs write the same bytes.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input', O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // literal 2v is v true, 2v+1 v false; binary clauses go to bin, the others to lng as size then literals
@@ -224,43 +225,91 @@ function cdcl(D: number, limit: number, ph: Int8Array) {
   }
 }
 
-// The share of clue c's placements on n free cells that fill each cell. F[j][i]: placements of blocks 0..j-1 in
-// cells [0,i); G[j][i]: of blocks j..k-1 in cells [i,n).
-function odds(n: number, c: number[]) {
-  const k = c.length, row = () => new Float64Array(n + 2), F = Array.from({ length: k + 1 }, row), G = Array.from({ length: k + 1 }, row);
-  const d = new Float64Array(n + 1), P = new Float64Array(n);
-  F[0].fill(1); G[k].fill(1);
-  for (let j = 1; j <= k; j++) for (let i = 1; i <= n; i++) { const s = i - c[j - 1]; F[j][i] = F[j][i - 1] + (s < 0 ? 0 : s ? F[j - 1][s - 1] : +(j == 1)); }
-  for (let j = k - 1; j >= 0; j--) for (let i = n - 1; i >= 0; i--) { const e = i + c[j]; G[j][i] = G[j][i + 1] + (e > n ? 0 : e < n ? G[j + 1][e + 1] : +(j == k - 1)); }
-  for (let j = 0; j < k; j++)
-    for (let s = 0; s + c[j] <= n; s++) {
-      const e = s + c[j], x = (s ? F[j][s - 1] : +!j) * (e < n ? G[j + 1][e + 1] : +(j == k - 1));
-      d[s] += x; d[e] -= x;
+// The nearest line to the scores s (one per cell) that meets clue c: the 0/1 line maximising the sum of s over its
+// filled cells, by DP over block ends. g[j*(n+1)+i]: best with blocks 1..j inside cells [0,i), row 0 all zero;
+// block j can only end in [e, e+slack], so only that stretch is computed. Block j ends at i where g steps up.
+const P = new Float64Array(80), g = new Float64Array(80 * 80);
+function proj(s: Float64Array, c: number[], out: Float64Array) {
+  const n = s.length, k = c.length, W = n + 1;
+  let slack = W, e = -1, i = n;
+  for (let i = 0; i < n; i++) P[i + 1] = P[i] + s[i];
+  for (const L of c) slack -= L + 1;
+  g.fill(0, 0, W);
+  for (let j = 1; j <= k; j++) {
+    const L = c[j - 1], r = j * W, q = r - W - L - +(j > 1);
+    let best = -Infinity;
+    e += L + 1;
+    for (let i = e; i <= e + slack; i++) {
+      const v = g[q + i] + P[i] - P[i - L];
+      if (v > best) best = v;
+      g[r + i] = best;
     }
-  for (let i = 0, r = 0; i < n; i++) P[i] = (r += d[i]) / F[k][n];
-  return P;
+  }
+  out.fill(0);
+  for (let j = k; j; j--) {
+    const L = c[j - 1];
+    while (i > e && g[j * W + i] == g[j * W + i - 1]) i--;
+    out.fill(1, i - L, i);
+    i -= L + 1; e -= L + 1;
+  }
 }
 
+// RRR (reflect-reflect-relax, a divide-and-concur method): each cell has a row copy and a column copy. Each step
+// reflects through concur (both copies take their mean; the reflection swaps them), projects every row and every
+// column to its nearest valid line, and moves each copy half way from the mean toward its projection. Done when
+// the rows' projection also meets every column clue. Each step costs 1.5*w*h work, a CDCL visit being 1.
+function rrr(w: number, h: number, R: number[][], C: number[][], limit: number) {
+  const N = w * h, xr = new Float64Array(N), xc = new Float64Array(N), pr = new Float64Array(N), pc = new Float64Array(N);
+  const s = new Float64Array(w), o = new Float64Array(w), t = new Float64Array(h), u = new Float64Array(h);
+  let seed = 12345;
+  for (let i = 0; i < N; i++) xr[i] = xc[i] = (seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32;
+  while (work < limit) {
+    work += 1.5 * N;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) s[x] = 2 * xc[y * w + x] - 1;
+      proj(s, R[y], o);
+      pr.set(o, y * w);
+    }
+    for (let x = 0; x < w; x++) {
+      for (let y = 0; y < h; y++) t[y] = 2 * xr[y * w + x] - 1;
+      proj(t, C[x], u);
+      for (let y = 0; y < h; y++) pc[y * w + x] = u[y];
+    }
+    for (let i = 0; i < N; i++) { const a = (xr[i] + xc[i]) / 2; xr[i] += (pr[i] - a) / 2; xc[i] += (pc[i] - a) / 2; }
+    let ok = 1;
+    for (let x = 0; x < w && ok; x++) {
+      let j = 0, run = 0;
+      for (let y = 0; y <= h; y++) if (y < h && pr[y * w + x]) run++; else if (run) { ok &&= +(C[x][j++] == run); run = 0; }
+      ok &&= +(j == C[x].length);
+    }
+    if (ok) return [pr, 1] as const;
+  }
+  return [pr, 0] as const;
+}
+
+// RRR first. A puzzle of up to 55 a side that RRR leaves after 2.2e7 work goes to CDCL, its phases RRR's last rows.
 function solve(text: string, budget: number) {
   const l = text.trim().split('\n'), [w, h] = l[0].split(' ').map(Number);
   const clue = (y: number) => (l[1 + y].trim() == '0' ? [] : l[1 + y].trim().split(/\s+/).map(Number));
   const cells = (n: number, f: (i: number) => number) => Array.from({ length: n }, (_, i) => f(i));
-  const ph = new Int8Array(w * h).fill(-1), R = cells(h, (y) => odds(w, clue(y)));
-  nv = w * h; bin = []; lng = [];
-  for (let y = 0; y < h; y++) line(cells(w, (x) => y * w + x), clue(y));
-  for (let x = 0; x < w; x++) line(cells(h, (y) => y * w + x), clue(h + x));
-  // a cell starts filled when its row's and column's odds together favour it
-  for (let x = 0; x < w; x++) odds(h, clue(h + x)).forEach((b, y) => { const a = R[y][x]; if (a * b > (1 - a) * (1 - b)) ph[y * w + x] = 1; });
-  const a = cdcl(w * h, work + budget, ph);
-  return cells(h, (y) => cells(w, (x) => (a && a[2 * (y * w + x)] > 0 ? '#' : '.')).join('') + '\n').join('');
+  const R = cells(h, clue), C = cells(w, (x) => clue(h + x)), end = work + budget, big = w > 55 || h > 55;
+  let [a, ok] = rrr(w, h, R, C, big ? end : Math.min(end, work + 2.2e7));
+  if (!ok && !big) {
+    nv = w * h; bin = []; lng = [];
+    R.forEach((c, y) => line(cells(w, (x) => y * w + x), c));
+    C.forEach((c, x) => line(cells(h, (y) => y * w + x), c));
+    const v = cdcl(w * h, end, Int8Array.from(a, (b) => 2 * b - 1));
+    a = cells(w * h, (i) => +(v && v[2 * i] > 0));
+  }
+  return cells(h, (y) => cells(w, (x) => (a[y * w + x] ? '#' : '.')).join('') + '\n').join('');
 }
 
-// The set's work: 1.8e8 visits, about 21 s in the kit's docker grader. Each puzzle may spend its weighted share of
-// what is left: up to 50 a side weighs 40, as those are nearly always in reach, and 60 to 70 a side weighs 1.
+// The set's work: 2e8, at most about 24 s in the kit's docker image. Each puzzle may spend its weighted share of what is
+// left: up to 55 a side weighs 3 and 60 to 70 a side 1, though the smaller ones nearly always need far less.
 const ids = readdirSync(I).sort(), texts = ids.map((id) => readFileSync(`${I}/${id}/puzzle.txt`, 'utf8'));
-const weight = texts.map((t) => (Math.max(...t.split('\n')[0].split(' ').map(Number)) > 55 ? 1 : 40));
+const weight = texts.map((t) => (Math.max(...t.split('\n')[0].split(' ').map(Number)) > 55 ? 1 : 3));
 ids.forEach((id, k) => {
   const share = weight[k] / weight.slice(k).reduce((s, x) => s + x, 0);
   mkdirSync(`${O}/${id}`, { recursive: true });
-  writeFileSync(`${O}/${id}/solution.txt`, solve(texts[k], (1.8e8 - work) * share));
+  writeFileSync(`${O}/${id}/solution.txt`, solve(texts[k], (2e8 - work) * share));
 });
