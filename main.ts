@@ -305,7 +305,7 @@ function solve(text: string, budget: number) {
   return cells(h, (y) => cells(w, (x) => (a[y * w + x] ? '#' : '.')).join('') + '\n').join('');
 }
 
-// The set's work: 2e8, at most about 24 s in the kit's docker image. Each puzzle may spend its weighted share of what is
+// The set's work: 1.6e8, at most about 20 s in the kit's docker image. Each puzzle may spend its weighted share of what is
 // left: up to 55 a side weighs 3 and 60 to 70 a side 1, though the smaller ones nearly always need far less.
 // Smallest puzzles (w*h) first, id breaking ties. A puzzle whose solve throws still gets an all-empty grid of its
 // size, so every instance is answered in format.
@@ -316,7 +316,7 @@ const jobs = readdirSync(I).sort().map((id) => {
 jobs.forEach((p, k) => {
   const share = p.weight / jobs.slice(k).reduce((s, q) => s + q.weight, 0);
   let out: string;
-  try { out = solve(p.text, (2e8 - work) * share); } catch { out = ('.'.repeat(p.w) + '\n').repeat(p.h); }
+  try { out = solve(p.text, (1.6e8 - work) * share); } catch { out = ('.'.repeat(p.w) + '\n').repeat(p.h); }
   mkdirSync(`${O}/${p.id}`, { recursive: true });
   writeFileSync(`${O}/${p.id}/solution.txt`, out);
 });
