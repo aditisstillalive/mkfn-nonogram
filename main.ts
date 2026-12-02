@@ -54,7 +54,8 @@ function cdcl(D: number, limit: number, ph: Int8Array) {
   const head = new Int32Array(L).fill(-1), val = new Int8Array(L), lev = new Int32Array(V), act = new Float64Array(V);
   // why[v]: -1 decision or unit, r >= 0 clause r, r <= -2 the binary clause whose false literal is -2-r
   const why = new Int32Array(V).fill(-1), seen = new Uint8Array(V), trail = new Int32Array(V), pos = new Int32Array(V).fill(-1);
-  const phase = new Int8Array(V), lim: number[] = [], heap: number[] = [], learnts: number[] = [];
+  const phase = new Int8Array(V), lim: number[] = [], heap: number[] = [];
+  let learnts: number[] = [];
   phase.set(ph);
   const store = (c: ArrayLike<number>, lbd: number) => {
     const n = c.length, r = top;
@@ -209,7 +210,7 @@ function cdcl(D: number, limit: number, ph: Int8Array) {
         const r = learnts[i];
         if (mem[r + 1] > 2 && !(why[mem[r + 4] >> 1] == r && val[mem[r + 4]] > 0)) mem[r + 1] = -1;
       }
-      learnts.splice(0, learnts.length, ...learnts.filter((r) => mem[r + 1] >= 0));
+      learnts = learnts.filter((r) => mem[r + 1] >= 0);
       maxLearnts *= 1.1;
     }
     let v = -1;
@@ -306,10 +307,16 @@ function solve(text: string, budget: number) {
 
 // The set's work: 2e8, at most about 24 s in the kit's docker image. Each puzzle may spend its weighted share of what is
 // left: up to 55 a side weighs 3 and 60 to 70 a side 1, though the smaller ones nearly always need far less.
-const ids = readdirSync(I).sort(), texts = ids.map((id) => readFileSync(`${I}/${id}/puzzle.txt`, 'utf8'));
-const weight = texts.map((t) => (Math.max(...t.split('\n')[0].split(' ').map(Number)) > 55 ? 1 : 3));
-ids.forEach((id, k) => {
-  const share = weight[k] / weight.slice(k).reduce((s, x) => s + x, 0);
-  mkdirSync(`${O}/${id}`, { recursive: true });
-  writeFileSync(`${O}/${id}/solution.txt`, solve(texts[k], (2e8 - work) * share));
+// Smallest puzzles (w*h) first, id breaking ties. A puzzle whose solve throws still gets an all-empty grid of its
+// size, so every instance is answered in format.
+const jobs = readdirSync(I).sort().map((id) => {
+  const text = readFileSync(`${I}/${id}/puzzle.txt`, 'utf8'), [w, h] = text.trim().split('\n')[0].split(' ').map(Number);
+  return { id, text, w, h, weight: w > 55 || h > 55 ? 1 : 3 };
+}).sort((a, b) => a.w * a.h - b.w * b.h || (a.id < b.id ? -1 : 1));
+jobs.forEach((p, k) => {
+  const share = p.weight / jobs.slice(k).reduce((s, q) => s + q.weight, 0);
+  let out: string;
+  try { out = solve(p.text, (2e8 - work) * share); } catch { out = ('.'.repeat(p.w) + '\n').repeat(p.h); }
+  mkdirSync(`${O}/${p.id}`, { recursive: true });
+  writeFileSync(`${O}/${p.id}/solution.txt`, out);
 });
